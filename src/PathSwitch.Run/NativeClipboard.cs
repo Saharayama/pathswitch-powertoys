@@ -19,22 +19,32 @@ internal sealed class NativeClipboard : IClipboard
             var data = GetClipboardData(UnicodeText);
             if (data == 0) return null;
             var size = GlobalSize(data);
-            if (size < 2 || size / 2 > int.MaxValue) return null;
+            if (size < sizeof(char)) return null;
             var pointer = GlobalLock(data);
             if (pointer == 0) return null;
             try
             {
-                // Read at most the allocation length, including a possible
-                // terminator; never read beyond a malformed clipboard buffer.
-                var text = Marshal.PtrToStringUni(pointer, (int)(size / 2));
-                if (text is null) return null;
-                int end = text.IndexOf('\0');
-                if (end < 0) return null;
-                return new ClipboardSnapshot(text[..end], GetClipboardSequenceNumber());
+                var text = ReadUnicodeText(pointer, size);
+                return text is null ? null : new ClipboardSnapshot(text, GetClipboardSequenceNumber());
             }
             finally { GlobalUnlock(data); }
         }
         finally { CloseClipboard(); }
+    }
+
+    internal static string? ReadUnicodeText(nint pointer, nuint sizeInBytes)
+    {
+        // GlobalSize includes padding. Probe only complete UTF-16 units, allowing
+        // one extra unit for the NUL after a maximum-length string.
+        int count = (int)nuint.Min(sizeInBytes / sizeof(char), PathConverter.MaxInputLength + 1);
+        var counter = new InputLineCounter();
+        for (int i = 0; i < count; i++)
+        {
+            char unit = unchecked((char)Marshal.ReadInt16(pointer, i * sizeof(char)));
+            if (unit == '\0') return Marshal.PtrToStringUni(pointer, i);
+            if (!counter.TryAdd(unit)) return null;
+        }
+        return null;
     }
 
     public CommitStatus Write(string text, uint? expectedSequence)

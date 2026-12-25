@@ -13,16 +13,23 @@ public sealed record SearchResult(Candidate Candidate, uint? ExpectedSequence, s
 
 public sealed class SearchEngine(IClipboard clipboard)
 {
+    public const int QueryAllowance = 256;
+
     private static bool IsDelimiter(char c) => c is ' ' or '\t';
 
     public IReadOnlyList<SearchResult> Search(string? raw, string? actionKeyword, ConversionContext context,
         IReadOnlySet<Mode>? enabledModes = null)
     {
+        // Bound the entire query before scanning even the leading whitespace.
+        if (raw is null || actionKeyword is null
+            || raw.Length > (long)actionKeyword.Length + PathConverter.MaxInputLength + QueryAllowance)
+            return [];
         if (string.IsNullOrWhiteSpace(raw) || string.IsNullOrWhiteSpace(actionKeyword)
             || actionKeyword == "*" || enabledModes is { Count: 0 }) return [];
-        raw = raw.TrimStart();
-        if (!raw.StartsWith(actionKeyword, StringComparison.OrdinalIgnoreCase)) return [];
-        var input = raw[actionKeyword.Length..];
+        // Parse without copying a potentially oversized direct input.
+        var query = raw.AsSpan().TrimStart();
+        if (!query.StartsWith(actionKeyword, StringComparison.OrdinalIgnoreCase)) return [];
+        var input = query[actionKeyword.Length..];
         // With the default backslash keyword, an unseparated UNC/rooted
         // input is ambiguous: stripping the first slash changes its meaning.
         // A delimiter or an explicit selector permits an intact rooted path.
@@ -32,7 +39,7 @@ public sealed class SearchEngine(IClipboard clipboard)
 
         // Keep the original suffix for host autocomplete. The host adds its
         // own action keyword; a clipboard-only query uses a nonempty space.
-        string display = string.IsNullOrWhiteSpace(input) ? " " : input;
+        var suffix = input;
         int tokenStart = 0;
         while (tokenStart < input.Length && IsDelimiter(input[tokenStart])) tokenStart++;
         if (tokenStart < input.Length
@@ -50,16 +57,20 @@ public sealed class SearchEngine(IClipboard clipboard)
             if (input.Length > 0 && IsDelimiter(input[0])) input = input[1..];
         }
 
-        uint? sequence = null;
-        if (string.IsNullOrWhiteSpace(input))
+        ClipboardSnapshot? snapshot = null;
+        if (input.IsWhiteSpace())
         {
-            var snapshot = clipboard.Read();
+            snapshot = clipboard.Read();
             if (snapshot is null) return [];
             input = snapshot.Text;
-            sequence = snapshot.Sequence;
         }
-        return PathConverter.GetCandidates(input, context, enabledModes)
-            .Select(candidate => new SearchResult(candidate, sequence, display)).ToArray();
+        if (!PathConverter.IsWithinLimits(input)) return [];
+        string text = snapshot?.Text ?? input.ToString();
+        var candidates = PathConverter.GetCandidatesForValidatedInput(text, context, enabledModes);
+        if (candidates.Count == 0) return [];
+
+        string display = suffix == input ? text : suffix.IsWhiteSpace() ? " " : suffix.ToString();
+        return candidates.Select(candidate => new SearchResult(candidate, snapshot?.Sequence, display)).ToArray();
     }
 
     public CommitStatus Commit(SearchResult result) =>

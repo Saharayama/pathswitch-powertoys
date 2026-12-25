@@ -1,5 +1,7 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using PathSwitch.Core;
+using PathSwitch.Run;
 
 int assertions = 0;
 var errors = new List<string>();
@@ -394,6 +396,230 @@ Equal(" ", suffixClipboard.QueryTextDisplay, "clipboard autocomplete avoids fall
 var rebuiltClipboard = newSearch.Search((keyword + " " + suffixClipboard.QueryTextDisplay).Trim(), keyword, standard).First();
 Equal(suffixClipboard.Candidate, rebuiltClipboard.Candidate, "host autocomplete preserves clipboard-only query");
 
+// Exercise the locked-buffer reader without Win32. StringToHGlobalUni adds a
+// final NUL; a smaller reported allocation can hide all or part of that unit.
+static string? ReadBuffer(string value, int? sizeInBytes = null)
+{
+    var pointer = Marshal.StringToHGlobalUni(value);
+    try
+    {
+        int bytes = sizeInBytes ?? (value.Length + 1) * sizeof(char);
+        return NativeClipboard.ReadUnicodeText(pointer, (nuint)bytes);
+    }
+    finally { Marshal.FreeHGlobal(pointer); }
+}
+
+const int limit = PathConverter.MaxInputLength;
+Equal(65_536, limit, "source length limit in UTF-16 units");
+Equal<string?>(null, ReadBuffer("", 0), "empty allocation");
+Equal<string?>(null, ReadBuffer("", 1), "incomplete first unit");
+Equal("", ReadBuffer(""), "empty terminated text");
+Equal<string?>(null, ReadBuffer("C:/a", 8), "NUL outside allocation");
+Equal<string?>(null, ReadBuffer("C:/a", 9), "incomplete UTF-16 terminator");
+Equal("C:/a", ReadBuffer("C:/a\0" + new string('x', limit * 16)), "short text in oversized allocation");
+
+static string SourceOfLength(int length) =>
+    "C:\\日本語\r\nunchanged\r\nD:\\".PadRight(length - 2, 'x') + "😀";
+
+foreach (int length in new[] { limit - 1, limit })
+{
+    var source = SourceOfLength(length);
+    Equal(length, source.Length, "boundary input length");
+    Equal(source, ReadBuffer(source), $"terminated buffer {length}");
+    var boundedClipboard = new FakeClipboard { Text = source, Sequence = 70 };
+    var boundedSearch = new SearchEngine(boundedClipboard);
+    var expectedSlash = new Candidate(Mode.Slash, source.Replace('\\', '/'), "C:/日本語", 2);
+    var preview = boundedSearch.Search(@"\s", keyword, standard).Single();
+    Equal(expectedSlash, preview.Candidate, $"clipboard multiline {length}");
+    Equal<uint?>(70, preview.ExpectedSequence, $"clipboard sequence {length}");
+    var typed = boundedSearch.Search("psw s " + source, "psw", standard).Single();
+    Equal(expectedSlash, typed.Candidate, $"direct multiline excluding keyword and selector {length}");
+    Equal("s " + source, typed.QueryTextDisplay, $"complete autocomplete {length}");
+    Equal(1, boundedClipboard.Reads, "direct input skips clipboard");
+    Equal(0, boundedClipboard.Writes, "boundary previews never write");
+}
+
+var atLimit = SourceOfLength(limit);
+Equal<string?>(null, ReadBuffer(atLimit, limit * 2 + 1), "partial NUL after maximum input");
+Equal(atLimit, ReadBuffer(atLimit + "\0x", limit * 2 + 3), "full NUL before odd padding");
+Equal(atLimit.Replace("\\", "\\\\"), PathConverter.GetCandidates(atLimit, standard)
+    .Single(c => c.Mode == Mode.Escape).Text, "output may grow beyond source limit");
+foreach (int length in new[] { limit + 1, limit * 16 })
+{
+    // Both ends contain convertible paths. Neither a prefix nor a subset of
+    // lines may be offered, even when the boundary splits a surrogate pair.
+    var source = SourceOfLength(length);
+    Equal<string?>(null, ReadBuffer(source), $"oversized native buffer {length}");
+    Equal(source, PathConverter.Convert(source, Mode.Slash, standard), $"no partial conversion {length}");
+    Equal(0, PathConverter.GetCandidates(source, standard).Count, $"no core candidates {length}");
+    var oversized = new FakeClipboard { Text = source, Sequence = 71 };
+    var engine = new SearchEngine(oversized);
+    Equal(0, engine.Search(keyword, keyword, standard).Count, $"oversized clipboard {length}");
+    Equal(source, oversized.Text, "oversized clipboard preserved");
+    oversized.Text = @"C:\fallback";
+    Equal(0, engine.Search(@"\ " + source, keyword, standard).Count, $"oversized direct {length}");
+    Equal(0, engine.Search(@"\s " + source, keyword, standard).Count, $"oversized selected direct {length}");
+    Equal(1, oversized.Reads, "oversized direct input never falls back");
+    Equal(0, oversized.Writes, "oversized queries never write");
+    Equal(@"C:\fallback", oversized.Text, "direct rejection preserves clipboard");
+    Equal(71u, oversized.Sequence, "clipboard sequence unchanged");
+    Equal("C:/fallback", engine.Search(@"\s", keyword, standard).Single().Candidate.Text, "normal query after rejection");
+}
+
+const int maxLines = PathConverter.MaxInputLines;
+Equal(1_024, maxLines, "nonempty line limit");
+Equal(256, SearchEngine.QueryAllowance, "query allowance");
+var limitsClipboard = new FakeClipboard { Text = @"C:\a", Sequence = 72 };
+var limitsSearch = new SearchEngine(limitsClipboard);
+const string customKey = "日本😀";
+int maxQuery = limit + customKey.Length + SearchEngine.QueryAllowance;
+foreach (int size in new[] { maxQuery - 1, maxQuery, maxQuery + 1 })
+{
+    string suffix = "s " + atLimit;
+    string rawQuery = (customKey + " " + suffix).PadLeft(size);
+    var matches = limitsSearch.Search(rawQuery, customKey, standard);
+    Equal(size > maxQuery ? 0 : 1, matches.Count, $"whole query length {size}");
+    if (size <= maxQuery)
+    {
+        Equal(suffix, matches.Single().QueryTextDisplay, "full selector and maximum input preserved");
+        Equal(atLimit.Replace('\\', '/'), matches.Single().Candidate.Text, "maximum source converted in full");
+    }
+}
+Equal(0, limitsClipboard.Reads, "direct boundary queries never read clipboard");
+var paddedSelector = (customKey + "s").PadRight(maxQuery);
+Equal(paddedSelector[customKey.Length..], limitsSearch.Search(paddedSelector, customKey, standard)
+    .Single().QueryTextDisplay, "clipboard selector at query limit retains padding");
+Equal(1, limitsClipboard.Reads, "clipboard at query limit read once");
+var hugeSpaces = new string(' ', limit * 4);
+foreach (string rawQuery in new[] { paddedSelector + " ", hugeSpaces + customKey, customKey + hugeSpaces,
+    customKey + "s" + hugeSpaces, customKey + hugeSpaces + "s", customKey + hugeSpaces + @"s C:\a",
+    customKey + "s" + hugeSpaces + @"C:\a", customKey + hugeSpaces + "s invalid", customKey + @"s C:\a" + hugeSpaces })
+    Equal(0, limitsSearch.Search(rawQuery, customKey, standard).Count, "reject oversized raw query");
+Equal(1, limitsClipboard.Reads, "oversized raw queries never read clipboard");
+var manySeparators = new string(' ', limit);
+var validSuffix = manySeparators + @"s C:\a";
+var paddedDirect = limitsSearch.Search(keyword + " " + validSuffix, keyword, standard).Single();
+Equal("C:/a", paddedDirect.Candidate.Text, "padding within raw query limit before selector");
+Equal(validSuffix, paddedDirect.QueryTextDisplay, "preserve padding in autocomplete when a candidate exists");
+Equal(1, limitsClipboard.Reads, "padded direct query skips clipboard");
+
+static string HomeLines(int count) => string.Concat(Enumerable.Repeat("~\n", count));
+foreach (int count in new[] { maxLines - 1, maxLines, maxLines + 1 })
+{
+    var unique = string.Join("\r\n", Enumerable.Range(0, count).Select(i => $@"C:\日本語😀\{i}"));
+    var variables = string.Join('\r', Enumerable.Repeat("%APPDATA%/a", count));
+    foreach (string inputText in new[] { HomeLines(count), unique, variables })
+    {
+        var mode = inputText == unique ? Mode.Slash : Mode.Windows;
+        string selector = mode == Mode.Slash ? @"\s" : @"\w";
+        var lineClipboard = new FakeClipboard { Text = inputText, Sequence = 73 };
+        var lineSearch = new SearchEngine(lineClipboard);
+        var pasted = lineSearch.Search(selector, keyword, environment);
+        var entered = lineSearch.Search(selector + " " + inputText, keyword, environment);
+        var converted = PathConverter.Convert(inputText, mode, environment);
+        if (count <= maxLines)
+        {
+            Equal(inputText, ReadBuffer(inputText), $"native accepts {count} lines");
+            Equal(count, pasted.Single().Candidate.ChangedLines, $"all {count} lines converted");
+            Equal(pasted.Single().Candidate, entered.Single().Candidate, "both sources convert identically");
+            Equal(converted, entered.Single().Candidate.Text, "public conversion agrees");
+        }
+        else
+        {
+            Equal<string?>(null, ReadBuffer(inputText), "native rejects excess lines");
+            Equal(0, pasted.Count, "clipboard line limit");
+            Equal(0, entered.Count, "direct line limit");
+            Equal(inputText, converted, "public conversion never converts a prefix");
+            Equal(0, PathConverter.GetCandidates(inputText, environment).Count, "public candidate line limit");
+        }
+        Equal(1, lineClipboard.Reads, "direct multiline input never falls back");
+        Equal(0, lineClipboard.Writes, "multiline queries do not write");
+        Equal(inputText, lineClipboard.Text, "original multiline clipboard preserved");
+    }
+}
+
+// Only CR and LF delimit runs. Whitespace and unconvertible lines still count.
+var mixedLines = "C:\\a\r\n\r\n" + string.Concat(Enumerable.Repeat(" \t\r\r\n\n", maxLines - 1));
+Equal(mixedLines.Replace('\\', '/'), limitsSearch.Search(@"\s " + mixedLines, keyword, standard)
+    .Single().Candidate.Text, "ignore empty lines and keep all separators");
+foreach (string extra in new[] { " ", "\t", "unchanged" })
+{
+    Equal(0, limitsSearch.Search(@"\s " + mixedLines + extra, keyword, standard).Count, "count final nonempty line");
+    Equal<string?>(null, ReadBuffer(mixedLines + extra), "native counts whitespace-only lines");
+}
+Equal("C:/a", ReadBuffer("C:/a\0" + HomeLines(maxLines + 1)), "lines after NUL are padding");
+
+foreach (string rejected in new[] { keyword + hugeSpaces, @"\s " + atLimit + "x", @"\ " + HomeLines(maxLines + 1), keyword })
+{
+    var generation = new QueryGuard();
+    long previous = generation.Begin(1)!.Value;
+    var earlier = limitsSearch.Search(@"\s C:\a", keyword, standard).Single();
+    generation.Begin(2);
+    if (rejected == keyword) limitsClipboard.Text = HomeLines(maxLines + 1);
+    Equal(0, limitsSearch.Search(rejected, keyword, standard).Count, "over-limit query returns no results");
+    Equal(CommitStatus.QueryChanged, generation.Commit(previous, () => limitsSearch.Commit(earlier)),
+        "over-limit query invalidates earlier action");
+    Equal("C:/a", limitsSearch.Search(@"\s C:\a", keyword, standard).Single().Candidate.Text, "recover after rejection");
+}
+Equal(0, limitsClipboard.Writes, "limits and stale actions never write");
+Equal(72u, limitsClipboard.Sequence, "limits preserve sequence");
+
+// Build inputs, delegates and native buffers outside the measured region.
+// Allow runtime noise, but catch even one copy of a 65,536-unit string (~128 KiB).
+void CheckAllocations<T>(string label, T small, T large, Func<T, bool> check)
+{
+    long Measure(T value)
+    {
+        for (int i = 0; i < 3; i++) Equal(true, check(value), label + " warmup");
+        const int repetitions = 4;
+        bool correct = true;
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < repetitions; i++) correct &= check(value);
+        long bytes = (GC.GetAllocatedBytesForCurrentThread() - start) / repetitions;
+        Equal(true, correct, label + " result");
+        Equal(true, bytes <= 16 * 1024, $"{label} allocation: {bytes} B/call");
+        return bytes;
+    }
+
+    long baseline = Measure(small);
+    long increased = Measure(large);
+    Equal(true, increased <= baseline + 4096, $"{label} growth: {baseline} to {increased} B/call");
+}
+
+const int smallSize = limit * 4;
+const int largeSize = limit * 32;
+var allocationClipboard = new FakeClipboard { Text = @"C:\a" };
+var allocationSearch = new SearchEngine(allocationClipboard);
+bool NoResults(string rawQuery) => allocationSearch.Search(rawQuery, keyword, standard).Count == 0;
+CheckAllocations("large direct path", @"\s " + SourceOfLength(smallSize), @"\s " + SourceOfLength(largeSize), NoResults);
+CheckAllocations("spaces before selector", keyword + hugeSpaces + @"s C:\a",
+    keyword + new string(' ', largeSize) + @"s C:\a", NoResults);
+CheckAllocations("spaces after selector", @"\s" + hugeSpaces, @"\s" + new string(' ', largeSize), NoResults);
+CheckAllocations("no autocomplete for invalid path", @"\s invalid", keyword + manySeparators + "s invalid", NoResults);
+var fewLinesOver = HomeLines(maxLines + 1);
+var manyLinesOver = HomeLines(limit / 2);
+CheckAllocations("direct line rejection", @"\ " + fewLinesOver, @"\ " + manyLinesOver, NoResults);
+Equal(0, allocationClipboard.Reads, "rejected direct queries skip clipboard");
+CheckAllocations("clipboard line rejection", fewLinesOver, manyLinesOver, value =>
+{
+    allocationClipboard.Text = value;
+    return NoResults(keyword);
+});
+Equal(0, allocationClipboard.Writes, "allocation probes never copy");
+
+void CheckNativeAllocations(string label, string buffer, int smallerUnits, string? result)
+{
+    var pointer = Marshal.StringToHGlobalUni(buffer);
+    try
+    {
+        CheckAllocations(label, (nuint)smallerUnits * sizeof(char), (nuint)(buffer.Length + 1) * sizeof(char),
+            bytes => NativeClipboard.ReadUnicodeText(pointer, bytes) == result);
+    }
+    finally { Marshal.FreeHGlobal(pointer); }
+}
+CheckNativeAllocations("native length rejection", SourceOfLength(largeSize), smallSize, null);
+CheckNativeAllocations("native short text", "C:/a\0" + new string('x', largeSize), smallSize, "C:/a");
+CheckNativeAllocations("native line rejection", manyLinesOver, fewLinesOver.Length, null);
 
 var options = PluginPreferences.ModeOptions;
 Equal(11, options.Count, "one setting per mode");
@@ -638,7 +864,16 @@ if (args.Contains("--windows-clipboard"))
         Console.Error.WriteLine("--windows-clipboard requires Windows and will overwrite the current clipboard.");
         return 2;
     }
-    var native = new PathSwitch.Run.NativeClipboard();
+    var native = new NativeClipboard();
+    Equal(CommitStatus.Success, native.Write(atLimit, null), "native seed at limit");
+    Equal(atLimit, native.Read()?.Text, "native exact limit read");
+    Equal(CommitStatus.Success, native.Write(atLimit + "x", null), "native seed over limit");
+    Equal<ClipboardSnapshot?>(null, native.Read(), "native over limit rejected");
+    string nativeLines = string.Concat(Enumerable.Repeat("~\r\n", maxLines));
+    Equal(CommitStatus.Success, native.Write(nativeLines, null), "native seed at line limit");
+    Equal(nativeLines, native.Read()?.Text, "native exact line limit read");
+    Equal(CommitStatus.Success, native.Write(nativeLines + " ", null), "native seed over line limit");
+    Equal<ClipboardSnapshot?>(null, native.Read(), "native extra whitespace line rejected");
     const string seed = "C:\\a  b\r\nD:\\日本語";
     Equal(CommitStatus.Success, native.Write(seed, null), "native write");
     var saved = native.Read();
