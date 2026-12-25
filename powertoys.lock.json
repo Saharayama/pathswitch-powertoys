@@ -1,0 +1,41 @@
+{
+  "powertoys_version": "0.103.3551",
+  "installer": {
+    "filename": "PowerToysSetup-0.103.3551.0-x64.exe",
+    "sha256": "6ec94b191a316722beb02034fb001b7b6e1304cb77ddfceac946708e9336149e"
+  },
+  "runtime": {
+    "tfm": "net11.0",
+    "framework_version": "11.0.0",
+    "target_framework": "net11.0-windows10.0.26100.0"
+  },
+  "references": [
+    "PowerToys.Common.UI.dll",
+    "PowerToys.ManagedCommon.dll",
+    "PowerToys.Settings.UI.Lib.dll",
+    "Wox.Plugin.dll",
+    "Wox.Infrastructure.dll",
+    "PowerToys.PowerLauncher.runtimeconfig.json"
+  ],
+  "verified_layout": {
+    "cab_offset": 1184584,
+    "cab_size": 314543871,
+    "msi_entry": "a2",
+    "cabinet_members": {
+      "cab2.cab": {
+        "PowerToys.PowerLauncher.runtimeconfig.json": "BaseApplicationsFiles_File_PowerToys.PowerLauncher.runtimeconfig.json"
+      },
+      "cab3.cab": {
+        "PowerToys.Common.UI.dll": "BaseApplicationsFiles_File_PowerToys.Common.UI.dll",
+        "PowerToys.ManagedCommon.dll": "BaseApplicationsFiles_File_PowerToys.ManagedCommon.dll"
+      },
+      "cab4.cab": {
+        "PowerToys.Settings.UI.Lib.dll": "BaseApplicationsFiles_File_PowerToys.Settings.UI.Lib.dll"
+      },
+      "cab5.cab": {
+        "Wox.Plugin.dll": "BaseApplicationsFiles_File_Wox.Plugin.dll",
+        "Wox.Infrastructure.dll": "BaseApplicationsFiles_File_Wox.Infrastructure.dll"
+      }
+    }
+  }
+}

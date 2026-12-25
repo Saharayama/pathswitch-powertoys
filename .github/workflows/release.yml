@@ -1,0 +1,74 @@
+name: Prepare draft release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vMAJOR.MINOR.PATCH)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: draft-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: '${{ steps.metadata.outputs.commit }}'
+      archive: '${{ steps.metadata.outputs.archive }}'
+    steps:
+      - name: Validate tag syntax
+        env:
+          TAG: '${{ inputs.tag }}'
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Validate tagged version
+        id: metadata
+        env:
+          TAG: '${{ inputs.tag }}'
+        run: python3 scripts/release-metadata.py
+
+  build:
+    needs: validate
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: '${{ needs.validate.outputs.commit }}'
+      expected_tag: '${{ inputs.tag }}'
+
+  draft:
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: PathSwitch-PowerToysRun-x64
+          path: release
+      - name: Verify tag and package, then create draft
+        env:
+          GH_TOKEN: '${{ github.token }}'
+          GH_REPO: '${{ github.repository }}'
+          TAG: '${{ inputs.tag }}'
+          COMMIT: '${{ needs.validate.outputs.commit }}'
+          ARCHIVE: '${{ needs.validate.outputs.archive }}'
+        working-directory: release
+        run: |
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$COMMIT"
+          sha256sum --check "$ARCHIVE.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists; review it manually."
+            exit 1
+          fi
+          gh release create "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --draft --verify-tag --title "PathSwitch $TAG" --notes "Review release notes and Windows smoke tests before publishing."

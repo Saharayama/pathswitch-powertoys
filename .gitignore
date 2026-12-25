@@ -1,0 +1,11 @@
+**/bin/
+**/obj/
+.deps/
+dist/
+.vs/
+*.user
+*.suo
+__pycache__/
+*.py[cod]
+.coverage
+.codex-worktree-name

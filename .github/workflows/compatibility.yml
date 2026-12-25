@@ -1,0 +1,45 @@
+name: PowerToys compatibility check
+on:
+  schedule:
+    - cron: '23 21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          global-json-file: global.json
+      - name: Probe current stable PowerToys
+        id: refs
+        run: python scripts/fetch-powertoys-refs.py --latest --candidate-lock .deps/candidate.lock.json --seven-zip "C:/Program Files/7-Zip/7z.exe"
+      - name: Test conversion and integration tooling
+        if: steps.refs.outputs.changed == 'true'
+        run: |
+          python -m unittest discover -s tests/tooling -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project tests/PathSwitch.Tests --configuration Release
+      - name: Build against candidate references
+        if: steps.refs.outputs.changed == 'true'
+        run: dotnet build src/PathSwitch.Run --configuration Release "-p:PowerToysDirectory=$PWD/.deps/powertoys-candidate"
+      - name: Package candidate
+        if: steps.refs.outputs.changed == 'true'
+        run: python scripts/package.py --output dist/candidate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.refs.outputs.changed == 'true'
+        with:
+          name: Compatibility-${{ steps.refs.outputs.version }}
+          path: |
+            dist/candidate/*.zip
+            dist/candidate/*.zip.sha256
+            .deps/candidate.lock.json
+          include-hidden-files: true
+          if-no-files-found: error

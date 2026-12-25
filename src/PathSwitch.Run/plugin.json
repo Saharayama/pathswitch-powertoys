@@ -1,0 +1,15 @@
+{
+  "ID": "904F77205D29487282D5416C2B00E1AF",
+  "ActionKeyword": "\\",
+  "IsGlobal": false,
+  "Name": "PathSwitch",
+  "Description": "Convert paths between Windows, Git Bash, WSL, and home-relative forms.",
+  "Author": "Saharayama",
+  "Version": "0.1.0",
+  "Language": "csharp",
+  "Website": "https://github.com/Saharayama/pathswitch-powertoys",
+  "ExecuteFileName": "Community.PowerToys.Run.Plugin.PathSwitch.dll",
+  "IcoPathDark": "Images/pathswitch.png",
+  "IcoPathLight": "Images/pathswitch.png",
+  "DynamicLoading": false
+}
