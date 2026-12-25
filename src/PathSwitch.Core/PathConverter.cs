@@ -50,8 +50,40 @@ public sealed class ConversionContext
 
 public sealed record Candidate(Mode Mode, string Text, string Preview, int ChangedLines);
 
+// Count the start of each [^\r\n]+ match, even if it contains only spaces.
+// The clipboard reader uses the same rule before allocating a managed string.
+public struct InputLineCounter
+{
+    private int lines;
+    private bool inLine;
+
+    public bool TryAdd(char unit)
+    {
+        if (unit is '\r' or '\n') inLine = false;
+        else if (!inLine)
+        {
+            if (lines == PathConverter.MaxInputLines) return false;
+            lines++;
+            inLine = true;
+        }
+        return true;
+    }
+}
+
 public static partial class PathConverter
 {
+    public const int MaxInputLength = 65_536; // UTF-16 code units across all lines.
+    public const int MaxInputLines = 1_024;
+
+    internal static bool IsWithinLimits(ReadOnlySpan<char> text)
+    {
+        if (text.Length > MaxInputLength) return false;
+        var counter = new InputLineCounter();
+        foreach (char unit in text)
+            if (!counter.TryAdd(unit)) return false;
+        return true;
+    }
+
     [GeneratedRegex(@"[^\r\n]+")]
     private static partial Regex Lines();
 
@@ -172,10 +204,14 @@ public static partial class PathConverter
     }
 
     public static string Convert(string text, Mode mode, ConversionContext context) =>
-        Lines().Replace(text, m => ConvertLine(m.Value, mode, context));
+        IsWithinLimits(text) ? Lines().Replace(text, m => ConvertLine(m.Value, mode, context)) : text;
 
     public static IReadOnlyList<Candidate> GetCandidates(string text, ConversionContext context,
-        IReadOnlySet<Mode>? enabledModes = null)
+        IReadOnlySet<Mode>? enabledModes = null) =>
+        IsWithinLimits(text) ? GetCandidatesForValidatedInput(text, context, enabledModes) : [];
+
+    internal static IReadOnlyList<Candidate> GetCandidatesForValidatedInput(string text, ConversionContext context,
+        IReadOnlySet<Mode>? enabledModes)
     {
         var results = new List<Candidate>();
         foreach (var mode in Enum.GetValues<Mode>())
