@@ -27,6 +27,8 @@ python scripts/package.py
 
 最新版の候補は`.deps/powertoys-candidate`に分離し、候補lockとZIPをアーティファクトに出す。TFMの変更・抽出失敗・ハッシュ不明はエラーとする。定期実行の停止・遅延にも注意する。
 
+MSI内の全CABを通して参照ファイルの名前を照合する。同名DLLの候補が複数ある場合は、既知の`BaseApplicationsFiles_File_<ファイル名>`に一意に一致する項目を優先する。該当項目が存在しない場合や複数ある場合は抽出を中止する。固定版の抽出には引き続きlockの検証済みレイアウトを使う。
+
 1. 新版を検出したら候補lock・公式SHA-256・ランタイムを確認し、対象バージョンのWindows実機で試す。
 2. 問題がなければlockを採用し、必要に応じてSDK・TFM・抽出レイアウト・参照DLL・READMEを更新する。APIやランタイムの変更には回帰テストを追加する。
 3. 固定版CIと実機テストの成功を確認し、`plugin.json`のVersionと一致する`vMAJOR.MINOR.PATCH`タグを作成する。

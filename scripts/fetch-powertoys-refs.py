@@ -198,40 +198,51 @@ def extract_pinned(seven_zip, installer, lock, work, stage):
 
 
 def matching_members(paths, refs):
-    """Recognize the known WiX-prefixed name or a plain filename."""
+    """Prefer the unique base application file among duplicate WiX names."""
     found = {}
     for target in refs:
-        matches = [p for p in paths if (p.casefold() == target.casefold()
-                   or p.casefold().endswith("_" + target.casefold()))]
+        name = target.casefold()
+        matches = [validate_member(p) for p in paths
+                   if p.casefold() == name or p.casefold().endswith("_" + name)]
         if len(matches) > 1:
-            raise ValueError(f"Ambiguous reference file: {target}")
+            # PowerToys includes copies of shared assemblies in other
+            # components (e.g. WinUI3 and LightSwitch). The previously
+            # verified Run references come from the base applications.
+            base = [p for p in matches
+                    if p.casefold() == "baseapplicationsfiles_file_" + name]
+            if len(base) != 1:
+                raise ValueError(f"Ambiguous reference file: {target}: {matches!r}")
+            matches = base
         if matches:
-            found[target] = validate_member(matches[0])
+            found[target] = matches[0]
     return found
 
 
 def discover_msi(seven_zip, msi, refs, work, stage):
     cabs = [p for p in seven_zip_list(seven_zip, msi)
             if re.fullmatch(r"cab[0-9]*\.cab", p, re.IGNORECASE)]
-    found = {}
-    layout = {}
+    if len(cabs) != len({cab.casefold() for cab in cabs}):
+        raise ValueError("Duplicate MSI cabinet names")
+    cabdir = work / "cabinets"
+    paths_by_cab = {}
     for cab in cabs:
-        cabdir = work / "cabinets"
         extract(seven_zip, msi, cabdir, cab)
-        archive = cabdir / cab
-        matches = matching_members(seven_zip_list(seven_zip, archive), refs)
-        if matches.keys() & found.keys():
-            raise ValueError("Duplicate reference files across MSI cabinets")
-        if matches:
-            members = work / "members" / cab
-            extract(seven_zip, archive, members, *matches.values())
-            for target, source in matches.items():
-                shutil.copy2(members / source, stage / target)
-            found.update(matches)
-            layout[cab] = matches
-        archive.unlink()
+        paths_by_cab[cab] = seven_zip_list(seven_zip, cabdir / cab)
+    # Resolve names across the entire MSI before extracting any reference.
+    # In particular, a second base application match must not be ignored.
+    found = matching_members([p for paths in paths_by_cab.values() for p in paths], refs)
     if set(found) != set(refs):
         raise ValueError(f"MSI lacks required references: {sorted(set(refs) - set(found))}")
+    layout = {}
+    for cab, paths in paths_by_cab.items():
+        matches = {target: source for target, source in found.items() if source in paths}
+        if matches:
+            members = work / "members" / cab
+            extract(seven_zip, cabdir / cab, members, *matches.values())
+            for target, source in matches.items():
+                shutil.copy2(members / source, stage / target)
+            layout[cab] = matches
+        (cabdir / cab).unlink()
     return layout
 
 

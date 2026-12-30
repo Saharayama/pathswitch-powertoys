@@ -111,6 +111,56 @@ class ReferencesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             refs.matching_members(["../Prefix_Wox.Plugin.dll"], ["Wox.Plugin.dll"])
 
+    def test_matching_members_prefers_unique_base_application(self):
+        target = "PowerToys.ManagedCommon.dll"
+        base = "BaseApplicationsFiles_File_" + target
+        candidates = ["WinUI3ApplicationsFiles_File_" + target, base,
+                      "LightSwitchFiles_File_" + target]
+        for paths in (candidates, list(reversed(candidates))):
+            with self.subTest(paths=paths):
+                self.assertEqual(refs.matching_members(paths, [target]), {target: base})
+        self.assertEqual(refs.matching_members([target, base.upper()], [target]),
+                         {target: base.upper()})
+        for paths in ([base, base.upper()],
+                      [base, "../Other_" + target],
+                      ["Other_BaseApplicationsFiles_File_" + target, "WinUI3_" + target]):
+            with self.subTest(paths=paths), self.assertRaises(ValueError):
+                refs.matching_members(paths, [target])
+
+    def test_discover_msi_resolves_duplicates_across_cabinets(self):
+        target = "PowerToys.ManagedCommon.dll"
+        base = "BaseApplicationsFiles_File_" + target
+        other = "WinUI3ApplicationsFiles_File_" + target
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder)
+            msi = p / "a2"
+            stage = p / "stage"
+            stage.mkdir()
+            entries = {"a2": ["cab6.cab", "cab9.cab"],
+                       "cab6.cab": [other], "cab9.cab": [base]}
+
+            def listing(_seven, archive):
+                return entries[archive.name]
+
+            def extraction(_seven, archive, output, *members):
+                output.mkdir(parents=True, exist_ok=True)
+                for member in members:
+                    (output / member).write_bytes(member.encode())
+
+            with patch.object(refs, "seven_zip_list", side_effect=listing), \
+                    patch.object(refs, "extract", side_effect=extraction):
+                layout = refs.discover_msi("7z", msi, [target], p, stage)
+                self.assertEqual(layout, {"cab9.cab": {target: base}})
+                self.assertEqual((stage / target).read_bytes(), base.encode())
+                for duplicate in (base, "LightSwitchFiles_File_" + target):
+                    entries["cab9.cab"] = [duplicate]
+                    entries["cab6.cab"] = [base if duplicate == base else other]
+                    (stage / target).unlink(missing_ok=True)
+                    with self.subTest(duplicate=duplicate), self.assertRaisesRegex(
+                            ValueError, "Ambiguous reference file"):
+                        refs.discover_msi("7z", msi, [target], p, stage)
+                    self.assertFalse((stage / target).exists())
+
     def test_discover_new_cabinet_numbers_and_msi_entry(self):
         # Simulate a bundle with relocated CABs and renamed MSI entry; no
         # real installer, 7-Zip, or network is needed for the decision logic.
