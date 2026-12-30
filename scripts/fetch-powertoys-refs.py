@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import mmap
+import ntpath
 import os
 import re
 import shutil
@@ -201,10 +202,13 @@ def extract_pinned(seven_zip, installer, lock, work, stage):
 
 def matches_reference(path, target):
     """Match a plain or WiX-prefixed filename, using case-folded inputs."""
+    # Match the final component even of malformed UNC-like paths. Callers
+    # validate the original entry, not this basename, before extraction.
+    name = ntpath.basename(path) or path.replace("\\", "/").rsplit("/", 1)[-1]
     # Include Windows trailing-dot/space aliases in discovery so that their
     # invalid archive names are rejected rather than silently ignored.
-    path = path.rstrip(" .")
-    return path == target or path.endswith("_" + target)
+    name = name.rstrip(" .")
+    return name == target or name.endswith("_" + target)
 
 
 def matching_members(paths, refs):

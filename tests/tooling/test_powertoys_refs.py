@@ -154,6 +154,37 @@ class ReferencesTests(unittest.TestCase):
                 with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, "Unsupported archive entry"):
                     refs.matching_members(paths, [target])
 
+    def test_matching_members_rejects_path_qualified_references(self):
+        target = "PowerToys.ManagedCommon.dll"
+        base = "BaseApplicationsFiles_File_" + target
+        for unsafe in ("../" + target, "..\\" + target, "sub/" + target,
+                       "sub\\Other_" + target, "C:" + target, "C:\\" + target,
+                       "//server/" + target, "//server/Other_" + target,
+                       "sub/" + target + ". "):
+            for paths in ([unsafe], [base, unsafe]):
+                with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, "Unsupported archive entry"):
+                    refs.matching_members(paths, [target])
+        self.assertEqual(refs.matching_members(["sub/Unrelated.dll", base], [target]),
+                         {target: base})
+
+    def test_discover_msi_rejects_path_qualified_reference_with_other_candidate(self):
+        target = "PowerToys.ManagedCommon.dll"
+        other = "WinUI3ApplicationsFiles_File_" + target
+        for unsafe in ("../" + target, "..\\" + target, "sub/" + target):
+            with self.subTest(unsafe=unsafe), tempfile.TemporaryDirectory() as folder:
+                p = Path(folder)
+                stage = p / "stage"
+                stage.mkdir()
+                entries = {"a2": ["cab1.cab", "data1.cab"],
+                           "cab1.cab": [unsafe], "data1.cab": [other]}
+                with patch.object(refs, "seven_zip_list", side_effect=lambda _, a: entries[a.name]), \
+                        patch.object(refs, "extract", side_effect=fake_extract) as extraction:
+                    with self.assertRaisesRegex(ValueError, "Unsupported archive entry"):
+                        refs.discover_msi("7z", p / "a2", [target], p, stage)
+                self.assertEqual(list(stage.iterdir()), [])
+                # No DLL extraction may take place, including from the otherwise valid CAB.
+                self.assertTrue(all(call.args[1].name == "a2" for call in extraction.call_args_list))
+
     def test_discover_msi_resolves_duplicates_across_cabinets(self):
         target = "PowerToys.ManagedCommon.dll"
         base = "BaseApplicationsFiles_File_" + target
