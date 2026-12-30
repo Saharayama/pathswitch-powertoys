@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import mmap
+import ntpath
 import os
 import re
 import shutil
@@ -21,6 +22,7 @@ LATEST = "https://api.github.com/repos/microsoft/PowerToys/releases/latest"
 CAB_HEADER = struct.Struct("<4sIIIII BB HHHHH")
 OLE_MAGIC = bytes.fromhex("d0cf11e0a1b11ae1")
 SAFE_MEMBER = re.compile(r"[A-Za-z0-9_.-]+")
+WINDOWS_DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", re.IGNORECASE)
 VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.\d+)?")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 # GitHub's official release assets may be redirected to these HTTPS hosts.
@@ -48,7 +50,8 @@ def open_github(url):
 
 
 def validate_member(name):
-    if not SAFE_MEMBER.fullmatch(name) or name in (".", ".."):
+    if (not SAFE_MEMBER.fullmatch(name) or name.startswith("-") or name.endswith(".")
+            or WINDOWS_DEVICE.fullmatch(name.split(".", 1)[0])):
         raise ValueError(f"Unsupported archive entry: {name!r}")
     return name
 
@@ -161,7 +164,7 @@ def copy_cabinet(installer, offset, size, destination):
 
 
 def seven_zip_list(seven_zip, archive):
-    result = subprocess.run([seven_zip, "l", "-slt", "-ba", "-sccUTF-8", str(archive)],
+    result = subprocess.run([seven_zip, "l", "-slt", "-ba", "-sccUTF-8", "--", str(archive)],
                             check=True, capture_output=True, encoding="utf-8", errors="strict")
     return [line.removeprefix("Path = ") for line in result.stdout.splitlines()
             if line.startswith("Path = ")]
@@ -171,8 +174,8 @@ def extract(seven_zip, archive, output, *members):
     output.mkdir(parents=True, exist_ok=True)
     for name in members:
         validate_member(name)
-    subprocess.run([seven_zip, "e", str(archive), *members, f"-o{output}",
-                    "-y", "-bd", "-bso0", "-bsp0"], check=True)
+    subprocess.run([seven_zip, "e", f"-o{output}", "-y", "-bd", "-bso0", "-bsp0",
+                    "--", str(archive), *members], check=True)
     for name in members:
         if not (output / name).is_file():
             raise ValueError(f"Archive entry not extracted: {name}")
@@ -197,41 +200,86 @@ def extract_pinned(seven_zip, installer, lock, work, stage):
     return layout
 
 
+def matches_reference(path, target):
+    """Match a plain or WiX-prefixed filename, using case-folded inputs."""
+    # Match the final component even of malformed UNC-like paths. Callers
+    # validate the original entry, not this basename, before extraction.
+    name = ntpath.basename(path) or path.replace("\\", "/").rsplit("/", 1)[-1]
+    # Include Windows trailing-dot/space aliases in discovery so that their
+    # invalid archive names are rejected rather than silently ignored.
+    name = name.rstrip(" .")
+    return name == target or name.endswith("_" + target)
+
+
 def matching_members(paths, refs):
-    """Recognize the known WiX-prefixed name or a plain filename."""
+    """Prefer the unique base application file among duplicate WiX names."""
     found = {}
     for target in refs:
-        matches = [p for p in paths if (p.casefold() == target.casefold()
-                   or p.casefold().endswith("_" + target.casefold()))]
+        name = target.casefold()
+        matches = [validate_member(p) for p in paths
+                   if matches_reference(p.casefold(), name)]
         if len(matches) > 1:
-            raise ValueError(f"Ambiguous reference file: {target}")
+            # PowerToys includes copies of shared assemblies in other
+            # components (e.g. WinUI3 and LightSwitch). The previously
+            # verified Run references come from the base applications.
+            base = [p for p in matches
+                    if p.casefold() == "baseapplicationsfiles_file_" + name]
+            if len(base) != 1:
+                raise ValueError(f"Ambiguous reference file: {target}: {matches!r}")
+            matches = base
         if matches:
-            found[target] = validate_member(matches[0])
+            found[target] = matches[0]
     return found
 
 
 def discover_msi(seven_zip, msi, refs, work, stage):
-    cabs = [p for p in seven_zip_list(seven_zip, msi)
-            if re.fullmatch(r"cab[0-9]*\.cab", p, re.IGNORECASE)]
-    found = {}
+    # Inspect all embedded .cab entries, including nonstandard names. Do not
+    # silently skip a CAB merely because its name is unsafe to extract.
+    cabs = [validate_member(p) for p in seven_zip_list(seven_zip, msi)
+            if p.casefold().rstrip(" .").endswith(".cab")]
+    if len(cabs) != len({cab.casefold() for cab in cabs}):
+        raise ValueError("Duplicate MSI cabinet names")
+    cabdir = work / "cabinets"
+    targets = [target.casefold() for target in refs]
+    locations = {}
+    for cab in cabs:
+        archive = cabdir / cab
+        extract(seven_zip, msi, cabdir, cab)
+        try:
+            for path in seven_zip_list(seven_zip, archive):
+                name = path.casefold()
+                if any(matches_reference(name, target) for target in targets):
+                    locations.setdefault(validate_member(path), []).append(cab)
+        finally:
+            archive.unlink()
+    # Keep only matching names and their locations, preserving repeated
+    # occurrences even when the exact same name appears in multiple CABs.
+    found = matching_members([p for p, cabinets in locations.items() for _ in cabinets], refs)
+    if set(found) != set(refs):
+        raise ValueError(f"MSI lacks required references: {sorted(set(refs) - set(found))}")
+    selected = {}
+    for target, source in found.items():
+        # A selected name is guaranteed to have exactly one location.
+        cab, = locations[source]
+        selected.setdefault(cab, {})[target] = source
+
+    # Re-extract only the selected CABs, one at a time, after resolving all
+    # references. This bounds temporary CAB storage to the largest single CAB.
     layout = {}
     for cab in cabs:
-        cabdir = work / "cabinets"
-        extract(seven_zip, msi, cabdir, cab)
+        if cab not in selected:
+            continue
+        matches = selected[cab]
         archive = cabdir / cab
-        matches = matching_members(seven_zip_list(seven_zip, archive), refs)
-        if matches.keys() & found.keys():
-            raise ValueError("Duplicate reference files across MSI cabinets")
-        if matches:
+        extract(seven_zip, msi, cabdir, cab)
+        try:
             members = work / "members" / cab
             extract(seven_zip, archive, members, *matches.values())
             for target, source in matches.items():
                 shutil.copy2(members / source, stage / target)
-            found.update(matches)
             layout[cab] = matches
-        archive.unlink()
-    if set(found) != set(refs):
-        raise ValueError(f"MSI lacks required references: {sorted(set(refs) - set(found))}")
+        finally:
+            archive.unlink()
     return layout
 
 
